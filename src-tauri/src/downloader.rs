@@ -6,8 +6,9 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tauri::Emitter;
 use tokio::fs::{File, OpenOptions};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio::time::{Duration, Instant};
 
@@ -17,6 +18,7 @@ pub struct GameDownloader {
     chunk_size: usize,
     progress_sender: Arc<Mutex<Option<mpsc::UnboundedSender<DownloadProgress>>>>,
     downloads: Arc<RwLock<HashMap<String, DownloadState>>>,
+    app_handle: Arc<Mutex<Option<tauri::AppHandle>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -44,7 +46,13 @@ impl GameDownloader {
             chunk_size: 1024 * 1024, // 1MB chunks
             progress_sender: Arc::new(Mutex::new(None)),
             downloads: Arc::new(RwLock::new(HashMap::new())),
+            app_handle: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub async fn set_app_handle(&self, app_handle: tauri::AppHandle) {
+        let mut handle = self.app_handle.lock().await;
+        *handle = Some(app_handle);
     }
 
     pub async fn set_progress_sender(&self, sender: mpsc::UnboundedSender<DownloadProgress>) {
@@ -87,7 +95,7 @@ impl GameDownloader {
         let semaphore = Arc::new(tokio::sync::Semaphore::new(self.max_concurrent_downloads));
         let mut handles = Vec::new();
 
-        for file_info in manifest.file_manifest_list {
+        for file_info in manifest.file_manifest_list.clone() {
             let semaphore = semaphore.clone();
             let client = self.client.clone();
             let install_path = install_path.clone();
@@ -117,7 +125,7 @@ impl GameDownloader {
                     }
 
                     // Send progress update
-                    Self::send_progress_static(&app_name, &downloads, &progress_sender).await;
+                    Self::send_progress_static(&app_name, &downloads, &progress_sender, &Arc::new(Mutex::new(None))).await;
                 }
 
                 result
@@ -289,12 +297,12 @@ impl GameDownloader {
         Ok(calculated_hash.eq_ignore_ascii_case(expected_hash))
     }
 
-    async fn verify_installation(
+    pub async fn verify_installation(
         &self,
         manifest: &DownloadManifest,
         install_path: &Path,
     ) -> Result<()> {
-        let app_name = &manifest.app_name;
+        let _app_name = &manifest.app_name;
 
         for file_info in &manifest.file_manifest_list {
             let file_path = install_path.join(&file_info.filename);
@@ -312,13 +320,14 @@ impl GameDownloader {
     }
 
     async fn send_progress(&self, app_name: &str) {
-        Self::send_progress_static(app_name, &self.downloads, &self.progress_sender).await;
+        Self::send_progress_static(app_name, &self.downloads, &self.progress_sender, &self.app_handle).await;
     }
 
     async fn send_progress_static(
         app_name: &str,
         downloads: &Arc<RwLock<HashMap<String, DownloadState>>>,
         progress_sender: &Arc<Mutex<Option<mpsc::UnboundedSender<DownloadProgress>>>>,
+        app_handle: &Arc<Mutex<Option<tauri::AppHandle>>>,
     ) {
         let state = {
             let downloads_guard = downloads.read().await;
@@ -358,7 +367,14 @@ impl GameDownloader {
 
             let sender_guard = progress_sender.lock().await;
             if let Some(sender) = sender_guard.as_ref() {
-                let _ = sender.send(progress);
+                let _ = sender.send(progress.clone());
+            }
+            drop(sender_guard);
+
+            // Also emit Tauri event
+            let app_handle_guard = app_handle.lock().await;
+            if let Some(handle) = app_handle_guard.as_ref() {
+                let _ = handle.emit("download-progress", &progress);
             }
         }
     }

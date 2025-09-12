@@ -2,6 +2,7 @@ import React from 'react';
 import { AppProvider, useApp } from './context/AppContext';
 import { AuthScreen } from './components/AuthScreen';
 import { GameLibrary } from './components/GameLibrary';
+import { DownloadProgress } from './components/DownloadProgress';
 import './App.css';
 
 const AppContent: React.FC = () => {
@@ -22,7 +23,12 @@ const AppContent: React.FC = () => {
     return <AuthScreen />;
   }
 
-  return <GameLibrary />;
+  return (
+    <>
+      <GameLibrary />
+      <DownloadProgress />
+    </>
+  );
 };
 
 function App() {

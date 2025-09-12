@@ -1,5 +1,5 @@
 use crate::models::*;
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, Row};
 use std::path::Path;

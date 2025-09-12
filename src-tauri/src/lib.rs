@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use tokio::sync::Mutex;
+use tauri::Manager;
 
 mod models;
 mod legendary;
@@ -19,7 +20,9 @@ pub fn run() {
             let app_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 match commands::AppState::new().await {
-                    Ok(state) => {
+                    Ok(mut state) => {
+                        // Set app handle for downloader
+                        state.downloader.set_app_handle(app_handle.clone()).await;
                         app_handle.manage(Arc::new(Mutex::new(state)));
                     }
                     Err(e) => {

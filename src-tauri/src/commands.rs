@@ -4,7 +4,7 @@ use anyhow::Result;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{mpsc, Mutex, RwLock};
 
 pub struct AppState {
@@ -24,7 +24,7 @@ impl AppState {
         let db_path = config_dir.join("database.db");
         let database = Database::new(&db_path).await?;
 
-        let legendary_client = LegendaryClient::new();
+        let legendary_client = LegendaryClient::new()?;
         let downloader = GameDownloader::new();
         let wine_manager = WineManager::new()?;
 
@@ -145,11 +145,12 @@ pub async fn start_download(
     app_name: String,
     install_path: Option<String>,
 ) -> Result<(), String> {
-    let app_state = state.lock().await;
-    
-    // Get install manifest from Legendary
-    let manifest = app_state.legendary_client.get_install_manifest(&app_name).await
-        .map_err(|e| format!("Failed to get install manifest: {}", e))?;
+    // Get the manifest first
+    let manifest = {
+        let app_state = state.lock().await;
+        app_state.legendary_client.get_install_manifest(&app_name).await
+            .map_err(|e| format!("Failed to get install manifest: {}", e))?
+    };
 
     // Determine install path
     let install_dir = if let Some(path) = install_path {
@@ -165,42 +166,39 @@ pub async fn start_download(
     // Create progress channel
     let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<DownloadProgress>();
     
-    // Store sender for potential cancellation
+    // Store sender for potential cancellation and set up downloader
     {
+        let app_state = state.lock().await;
         let mut senders = app_state.download_progress_senders.write().await;
         senders.insert(app_name.clone(), progress_tx.clone());
+        drop(senders);
+        
+        app_state.downloader.set_progress_sender(progress_tx).await;
     }
 
-    // Set up downloader progress sender
-    app_state.downloader.set_progress_sender(progress_tx).await;
-
     let app_handle_clone = app_handle.clone();
-    let app_name_clone = app_name.clone();
+    let _app_name_clone = app_name.clone();
     
     // Spawn progress listener
     tokio::spawn(async move {
         while let Some(progress) = progress_rx.recv().await {
             // Emit progress to frontend
             let _ = app_handle_clone.emit("download-progress", &progress);
-            
-            // Save progress to database (optional, for persistence)
-            // Note: In a real implementation, you might want to save less frequently
         }
     });
 
-    let downloader = &app_state.downloader;
-    let database = &app_state.database;
-    let manifest_clone = manifest.clone();
+    // Clone the state Arc for the background task
+    let state_arc = state.inner().clone();
     let install_dir_clone = install_dir.clone();
     let app_name_for_task = app_name.clone();
-    let db_clone = database;
 
     // Start download in background
     tokio::spawn(async move {
-        match downloader.download_game(manifest_clone, install_dir_clone).await {
+        let app_state = state_arc.lock().await;
+        match app_state.downloader.download_game(manifest, install_dir_clone).await {
             Ok(()) => {
                 // Mark as installed in database
-                let _ = db_clone.update_game_install_status(&app_name_for_task, true, Some(&install_dir.to_string_lossy())).await;
+                let _ = app_state.database.update_game_install_status(&app_name_for_task, true, Some(&install_dir.to_string_lossy())).await;
             }
             Err(e) => {
                 eprintln!("Download failed for {}: {}", app_name_for_task, e);
