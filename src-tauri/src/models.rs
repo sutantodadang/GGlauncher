@@ -1,5 +1,5 @@
-use serde::{Deserialize, Serialize};
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Game {
@@ -11,6 +11,8 @@ pub struct Game {
     pub build_version: Option<String>,
     pub can_run_offline: bool,
     pub catalog_item_id: String,
+    pub namespace: String,
+    pub label_name: String,
     pub is_dlc: bool,
     pub platform: String,
     pub install_size: u64,
@@ -23,8 +25,9 @@ pub struct Game {
     pub metadata: GameMetadata,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct GameMetadata {
+    pub title: Option<String>,
     pub description: Option<String>,
     pub developer: Option<String>,
     pub publisher: Option<String>,
@@ -34,7 +37,7 @@ pub struct GameMetadata {
     pub images: GameImages,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct GameImages {
     pub tall_cover: Option<String>,
     pub wide_cover: Option<String>,
@@ -104,7 +107,7 @@ pub struct DownloadProgress {
     pub error_message: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DownloadStatus {
     Queued,
     Downloading,
@@ -131,4 +134,14 @@ pub struct AuthStatus {
     pub is_authenticated: bool,
     pub username: Option<String>,
     pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthJsonData {
+    pub redirect_url: Option<String>,
+    pub authorization_code: String,
+    pub exchange_code: Option<String>,
+    pub sid: Option<String>,
+    pub sso_v2_enabled: Option<bool>,
 }

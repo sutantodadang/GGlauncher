@@ -130,6 +130,26 @@ impl Database {
             [],
         )?;
 
+        // Epic tokens table for persistent authentication
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS epic_tokens (
+                id INTEGER PRIMARY KEY,
+                access_token TEXT NOT NULL,
+                refresh_token TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                created_at TEXT,
+                updated_at TEXT
+            )",
+            [],
+        )?;
+
+        // Add namespace column if it doesn't exist (migration)
+        conn.execute("ALTER TABLE games ADD COLUMN namespace TEXT DEFAULT ''", []).ok();
+        // Add label_name column if it doesn't exist (migration)
+        conn.execute("ALTER TABLE games ADD COLUMN label_name TEXT DEFAULT ''", []).ok();
+
         // Create indexes for better performance
         conn.execute("CREATE INDEX IF NOT EXISTS idx_games_installed ON games(installed)", [])?;
         conn.execute("CREATE INDEX IF NOT EXISTS idx_games_app_title ON games(app_title)", [])?;
@@ -145,12 +165,12 @@ impl Database {
         conn.execute(
             "INSERT OR REPLACE INTO games (
                 app_name, app_title, app_version, asset_id, base_url, build_version,
-                can_run_offline, catalog_item_id, is_dlc, platform, install_size,
+                can_run_offline, catalog_item_id, namespace, label_name, is_dlc, platform, install_size,
                 download_size, install_path, installed, needs_verification, executable,
                 launch_parameters, created_at, updated_at
             ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                COALESCE((SELECT created_at FROM games WHERE app_name = ?1), ?18), ?18
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19,
+                COALESCE((SELECT created_at FROM games WHERE app_name = ?1), ?20), ?20
             )",
             params![
                 game.app_name,
@@ -161,6 +181,8 @@ impl Database {
                 game.build_version,
                 game.can_run_offline,
                 game.catalog_item_id,
+                game.namespace,
+                game.label_name,
                 game.is_dlc,
                 game.platform,
                 game.install_size as i64,
@@ -213,7 +235,7 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT 
                 g.app_name, g.app_title, g.app_version, g.asset_id, g.base_url, g.build_version,
-                g.can_run_offline, g.catalog_item_id, g.is_dlc, g.platform, g.install_size,
+                g.can_run_offline, g.catalog_item_id, g.namespace, g.label_name, g.is_dlc, g.platform, g.install_size,
                 g.download_size, g.install_path, g.installed, g.needs_verification, g.executable,
                 g.launch_parameters,
                 m.description, m.developer, m.publisher, m.release_date, m.genres, m.tags,
@@ -241,7 +263,7 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT 
                 g.app_name, g.app_title, g.app_version, g.asset_id, g.base_url, g.build_version,
-                g.can_run_offline, g.catalog_item_id, g.is_dlc, g.platform, g.install_size,
+                g.can_run_offline, g.catalog_item_id, g.namespace, g.label_name, g.is_dlc, g.platform, g.install_size,
                 g.download_size, g.install_path, g.installed, g.needs_verification, g.executable,
                 g.launch_parameters,
                 m.description, m.developer, m.publisher, m.release_date, m.genres, m.tags,
@@ -270,7 +292,7 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT 
                 g.app_name, g.app_title, g.app_version, g.asset_id, g.base_url, g.build_version,
-                g.can_run_offline, g.catalog_item_id, g.is_dlc, g.platform, g.install_size,
+                g.can_run_offline, g.catalog_item_id, g.namespace, g.label_name, g.is_dlc, g.platform, g.install_size,
                 g.download_size, g.install_path, g.installed, g.needs_verification, g.executable,
                 g.launch_parameters,
                 m.description, m.developer, m.publisher, m.release_date, m.genres, m.tags,
@@ -411,10 +433,73 @@ impl Database {
         }
     }
 
+    pub async fn clear_auth_status(&self) -> Result<()> {
+        let conn = self.conn.lock().await;
+        
+        conn.execute("DELETE FROM auth_status WHERE id = 1", [])?;
+        
+        Ok(())
+    }
+
+    pub async fn save_epic_tokens(&self, tokens: &crate::legendary_binary::EpicTokens) -> Result<()> {
+        let conn = self.conn.lock().await;
+        let now = Utc::now().to_rfc3339();
+
+        conn.execute(
+            "INSERT OR REPLACE INTO epic_tokens (id, access_token, refresh_token, expires_at, account_id, display_name, created_at, updated_at)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, COALESCE((SELECT created_at FROM epic_tokens WHERE id = 1), ?6), ?6)",
+            params![
+                tokens.access_token,
+                tokens.refresh_token,
+                tokens.expires_at.to_rfc3339(),
+                tokens.account_id,
+                tokens.display_name,
+                now,
+            ],
+        )?;
+
+        Ok(())
+    }
+
+    pub async fn get_epic_tokens(&self) -> Result<Option<crate::legendary_binary::EpicTokens>> {
+        let conn = self.conn.lock().await;
+
+        let mut stmt = conn.prepare(
+            "SELECT access_token, refresh_token, expires_at, account_id, display_name FROM epic_tokens WHERE id = 1"
+        )?;
+
+        let result = stmt.query_row([], |row| {
+            let expires_at_str: String = row.get(2)?;
+            let expires_at = DateTime::parse_from_rfc3339(&expires_at_str)
+                .map_err(|e| rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e)))?
+                .with_timezone(&Utc);
+
+            Ok(crate::legendary_binary::EpicTokens {
+                access_token: row.get(0)?,
+                refresh_token: row.get(1)?,
+                expires_at,
+                account_id: row.get(3)?,
+                display_name: row.get(4)?,
+            })
+        });
+
+        match result {
+            Ok(tokens) => Ok(Some(tokens)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(anyhow::Error::from(e)),
+        }
+    }
+
+    pub async fn clear_epic_tokens(&self) -> Result<()> {
+        let conn = self.conn.lock().await;
+        conn.execute("DELETE FROM epic_tokens WHERE id = 1", [])?;
+        Ok(())
+    }
+
     fn row_to_game(&self, row: &Row) -> Result<Game, rusqlite::Error> {
-        let genres_str: Option<String> = row.get(21)?;
-        let tags_str: Option<String> = row.get(22)?;
-        let screenshots_str: Option<String> = row.get(26)?;
+        let genres_str: Option<String> = row.get(22)?;
+        let tags_str: Option<String> = row.get(23)?;
+        let screenshots_str: Option<String> = row.get(27)?;
 
         let genres = genres_str
             .and_then(|s| serde_json::from_str(&s).ok())
@@ -428,7 +513,7 @@ impl Database {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
 
-        let release_date_str: Option<String> = row.get(20)?;
+        let release_date_str: Option<String> = row.get(21)?;
         let release_date = release_date_str
             .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
             .map(|dt| dt.with_timezone(&Utc));
@@ -442,26 +527,29 @@ impl Database {
             build_version: row.get(5)?,
             can_run_offline: row.get(6)?,
             catalog_item_id: row.get(7)?,
-            is_dlc: row.get(8)?,
-            platform: row.get(9)?,
-            install_size: row.get::<_, i64>(10)? as u64,
-            download_size: row.get::<_, i64>(11)? as u64,
-            install_path: row.get(12)?,
-            installed: row.get(13)?,
-            needs_verification: row.get(14)?,
-            executable: row.get(15)?,
-            launch_parameters: row.get(16)?,
+            namespace: row.get(8)?,
+            label_name: row.get(9)?,
+            is_dlc: row.get(10)?,
+            platform: row.get(11)?,
+            install_size: row.get::<_, i64>(12)? as u64,
+            download_size: row.get::<_, i64>(13)? as u64,
+            install_path: row.get(14)?,
+            installed: row.get(15)?,
+            needs_verification: row.get(16)?,
+            executable: row.get(17)?,
+            launch_parameters: row.get(18)?,
             metadata: GameMetadata {
-                description: row.get(17)?,
-                developer: row.get(18)?,
-                publisher: row.get(19)?,
+                title: None, // TODO: Add title column to database
+                description: row.get(19)?,
+                developer: row.get(20)?,
+                publisher: row.get(21)?,
                 release_date,
                 genres,
                 tags,
                 images: GameImages {
-                    tall_cover: row.get(23)?,
-                    wide_cover: row.get(24)?,
-                    logo: row.get(25)?,
+                    tall_cover: row.get(25)?,
+                    wide_cover: row.get(26)?,
+                    logo: row.get(27)?,
                     screenshots,
                 },
             },

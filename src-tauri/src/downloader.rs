@@ -11,7 +11,9 @@ use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio::time::{Duration, Instant};
+use tokio::process::Child;
 
+#[derive(Clone)]
 pub struct GameDownloader {
     client: Client,
     max_concurrent_downloads: usize,
@@ -19,6 +21,7 @@ pub struct GameDownloader {
     progress_sender: Arc<Mutex<Option<mpsc::UnboundedSender<DownloadProgress>>>>,
     downloads: Arc<RwLock<HashMap<String, DownloadState>>>,
     app_handle: Arc<Mutex<Option<tauri::AppHandle>>>,
+    running_processes: Arc<RwLock<HashMap<String, Arc<Mutex<Option<Child>>>>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +50,7 @@ impl GameDownloader {
             progress_sender: Arc::new(Mutex::new(None)),
             downloads: Arc::new(RwLock::new(HashMap::new())),
             app_handle: Arc::new(Mutex::new(None)),
+            running_processes: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -88,151 +92,217 @@ impl GameDownloader {
         // Send initial progress
         self.send_progress(&app_name).await;
 
-        // Create install directory
-        tokio::fs::create_dir_all(&install_path).await?;
-
-        // Download files with semaphore for concurrency control
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(self.max_concurrent_downloads));
-        let mut handles = Vec::new();
-
-        for file_info in manifest.file_manifest_list.clone() {
-            let semaphore = semaphore.clone();
-            let client = self.client.clone();
-            let install_path = install_path.clone();
-            let app_name = app_name.clone();
-            let downloads = self.downloads.clone();
-            let progress_sender = self.progress_sender.clone();
-            let base_urls = manifest.base_urls.clone();
-
-            let handle = tokio::spawn(async move {
-                let _permit = semaphore.acquire().await.unwrap();
+        // Use legendary install command instead of downloading files directly
+        // This handles authentication and URL construction internally
+        println!("🚀 Starting legendary install for {}", app_name);
+        
+        match Self::run_legendary_install(&app_name, &install_path, &self.running_processes, &self.downloads, &self.progress_sender, &self.app_handle).await {
+            Ok(()) => {
+                println!("✅ Legendary install completed for {}", app_name);
                 
-                let result = Self::download_file(
-                    &client,
-                    &file_info,
-                    &base_urls,
-                    &install_path,
-                ).await;
-
-                if result.is_ok() {
-                    // Update progress
-                    {
-                        let mut downloads_guard = downloads.write().await;
-                        if let Some(state) = downloads_guard.get_mut(&app_name) {
-                            state.files_completed += 1;
-                            state.bytes_downloaded += file_info.file_size;
-                        }
+                // Mark as completed
+                {
+                    let mut downloads = self.downloads.write().await;
+                    if let Some(state) = downloads.get_mut(&app_name) {
+                        state.status = DownloadStatus::Completed;
+                        state.bytes_downloaded = state.bytes_total;
+                        state.files_completed = state.files_total;
                     }
-
-                    // Send progress update
-                    Self::send_progress_static(&app_name, &downloads, &progress_sender, &Arc::new(Mutex::new(None))).await;
                 }
-
-                result
-            });
-
-            handles.push(handle);
-        }
-
-        // Wait for all downloads to complete
-        let mut all_successful = true;
-        for handle in handles {
-            match handle.await {
-                Ok(Ok(())) => {},
-                Ok(Err(e)) => {
-                    eprintln!("File download failed: {}", e);
-                    all_successful = false;
-                },
-                Err(e) => {
-                    eprintln!("Task failed: {}", e);
-                    all_successful = false;
-                },
-            }
-        }
-
-        // Update final status
-        {
-            let mut downloads = self.downloads.write().await;
-            if let Some(state) = downloads.get_mut(&app_name) {
-                state.status = if all_successful {
-                    DownloadStatus::Verifying
-                } else {
-                    DownloadStatus::Failed
-                };
-            }
-        }
-
-        if all_successful {
-            // Verify downloaded files
-            self.verify_installation(&manifest, &install_path).await?;
-            
-            // Mark as completed
-            {
-                let mut downloads = self.downloads.write().await;
-                if let Some(state) = downloads.get_mut(&app_name) {
-                    state.status = DownloadStatus::Completed;
+                
+                self.send_progress(&app_name).await;
+                Ok(())
+            },
+            Err(e) => {
+                println!("❌ Legendary install failed for {}: {}", app_name, e);
+                
+                // Mark as failed
+                {
+                    let mut downloads = self.downloads.write().await;
+                    if let Some(state) = downloads.get_mut(&app_name) {
+                        state.status = DownloadStatus::Failed;
+                    }
                 }
+                
+                self.send_progress(&app_name).await;
+                Err(e)
             }
-        }
-
-        self.send_progress(&app_name).await;
-
-        if all_successful {
-            Ok(())
-        } else {
-            Err(anyhow!("Some files failed to download"))
         }
     }
 
-    async fn download_file(
-        client: &Client,
-        file_info: &FileInfo,
-        base_urls: &[String],
-        install_path: &Path,
-    ) -> Result<()> {
-        let file_path = install_path.join(&file_info.filename);
+    async fn run_legendary_install(app_name: &str, install_path: &Path, running_processes: &Arc<RwLock<HashMap<String, Arc<Mutex<Option<Child>>>>>>, downloads: &Arc<RwLock<HashMap<String, DownloadState>>>, progress_sender: &Arc<Mutex<Option<mpsc::UnboundedSender<DownloadProgress>>>>, app_handle: &Arc<Mutex<Option<tauri::AppHandle>>>) -> Result<()> {
+        use tokio::process::Command as TokioCommand;
+        use tokio::io::{AsyncBufReadExt, BufReader};
         
-        // Create parent directories
-        if let Some(parent) = file_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+        // Get the directory where the current executable is located
+        let exe_path = std::env::current_exe()?;
+        let exe_dir = exe_path.parent().unwrap_or(std::path::Path::new("."));
+        let legendary_path = exe_dir.join("legendary.exe");
+
+        println!("📦 Running legendary install for {} to {}", app_name, install_path.display());
+        
+        // Run legendary install with --yes to avoid prompts
+        let mut command = TokioCommand::new(legendary_path);
+        command
+            .args(&["install", app_name, "--yes"])
+            .arg("--game-folder")
+            .arg(install_path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+
+        let mut child = command.spawn()?;
+        
+        // Get stdout and stderr handles
+        let stdout = child.stdout.take().ok_or_else(|| anyhow!("Failed to capture stdout"))?;
+        let stderr = child.stderr.take().ok_or_else(|| anyhow!("Failed to capture stderr"))?;
+        
+        // Store the process handle
+        {
+            let mut processes = running_processes.write().await;
+            processes.insert(app_name.to_string(), Arc::new(Mutex::new(Some(child))));
         }
 
-        // Check if file already exists and has correct size/hash
-        if file_path.exists() {
-            if let Ok(existing_file) = File::open(&file_path).await {
-                let metadata = existing_file.metadata().await?;
-                if metadata.len() == file_info.file_size {
-                    // Verify hash
-                    if Self::verify_file_hash(&file_path, &file_info.hash).await? {
-                        return Ok(()); // File already correct
+        // Create readers for stdout and stderr
+        let mut stdout_reader = BufReader::new(stdout).lines();
+        let mut stderr_reader = BufReader::new(stderr).lines();
+        
+        // Monitor output in real-time
+        let app_name_clone = app_name.to_string();
+        let downloads_clone = downloads.clone();
+        let progress_sender_clone = progress_sender.clone();
+        let app_handle_clone = app_handle.clone();
+        
+        let monitor_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    // Read stdout
+                    line = stdout_reader.next_line() => {
+                        match line {
+                            Ok(Some(line)) => {
+                                println!("📝 Legendary stdout: {}", line);
+                                Self::parse_legendary_output(&app_name_clone, &line, &downloads_clone, &progress_sender_clone, &app_handle_clone).await;
+                            }
+                            Ok(None) => break, // EOF
+                            Err(e) => {
+                                println!("❌ Error reading stdout: {}", e);
+                                break;
+                            }
+                        }
+                    }
+                    
+                    // Read stderr
+                    line = stderr_reader.next_line() => {
+                        match line {
+                            Ok(Some(line)) => {
+                                println!("📝 Legendary stderr: {}", line);
+                                Self::parse_legendary_output(&app_name_clone, &line, &downloads_clone, &progress_sender_clone, &app_handle_clone).await;
+                            }
+                            Ok(None) => break, // EOF
+                            Err(e) => {
+                                println!("❌ Error reading stderr: {}", e);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        // Wait for the process to complete
+        let status_result = {
+            let mut processes = running_processes.write().await;
+            if let Some(process_arc) = processes.get_mut(app_name) {
+                let mut process_guard = process_arc.lock().await;
+                if let Some(child) = process_guard.as_mut() {
+                    child.wait().await
+                } else {
+                    return Err(anyhow!("Process was cancelled"));
+                }
+            } else {
+                return Err(anyhow!("Process not found"));
+            }
+        };
+
+        // Wait for the monitoring task to complete
+        let _ = monitor_task.await;
+
+        // Remove the process handle
+        {
+            let mut processes = running_processes.write().await;
+            processes.remove(app_name);
+        }
+
+        if status_result?.success() {
+            println!("✅ Legendary install completed successfully for {}", app_name);
+            Ok(())
+        } else {
+            println!("❌ Legendary install failed for {}", app_name);
+            Err(anyhow!("Legendary install failed"))
+        }
+    }
+
+    async fn parse_legendary_output(
+        app_name: &str,
+        line: &str,
+        downloads: &Arc<RwLock<HashMap<String, DownloadState>>>,
+        progress_sender: &Arc<Mutex<Option<mpsc::UnboundedSender<DownloadProgress>>>>,
+        app_handle: &Arc<Mutex<Option<tauri::AppHandle>>>,
+    ) {
+        // Parse different types of legendary output
+        
+        // Progress percentage: "[ 45%] [123.4 MiB/s] [ETA: 2m 30s] ..."
+        if let Some(captures) = regex::Regex::new(r"\[(\d+)%\]").unwrap().captures(line) {
+            if let Ok(percentage) = captures[1].parse::<u32>() {
+                let mut downloads_guard = downloads.write().await;
+                if let Some(state) = downloads_guard.get_mut(app_name) {
+                    if state.bytes_total > 0 {
+                        state.bytes_downloaded = (state.bytes_total * percentage as u64) / 100;
+                        state.files_completed = (state.files_total * percentage) / 100;
+                    }
+                    
+                    // Send progress update
+                    Self::send_progress_static(app_name, downloads, progress_sender, app_handle).await;
+                    
+                    if percentage % 10 == 0 { // Log every 10%
+                        println!("📦 {} download progress: {}%", app_name, percentage);
                     }
                 }
             }
         }
-
-        // Try downloading from each base URL until successful
-        for base_url in base_urls {
-            let url = format!("{}/{}", base_url.trim_end_matches('/'), file_info.filename);
-            
-            match Self::download_file_from_url(client, &url, &file_path, file_info.file_size).await {
-                Ok(()) => {
-                    // Verify downloaded file
-                    if Self::verify_file_hash(&file_path, &file_info.hash).await? {
-                        return Ok(());
-                    } else {
-                        // Hash mismatch, try next URL
-                        let _ = tokio::fs::remove_file(&file_path).await;
-                        continue;
-                    }
-                },
-                Err(e) => {
-                    eprintln!("Failed to download from {}: {}", url, e);
-                    continue;
+        
+        // Speed information: "[123.4 MiB/s]"
+        if let Some(captures) = regex::Regex::new(r"\[([\d.]+) ([KMGT]iB)/s\]").unwrap().captures(line) {
+            if let (Ok(speed), Ok(unit)) = (captures[1].parse::<f64>(), captures[2].parse::<String>()) {
+                let _speed_bytes = match unit.as_str() {
+                    "KiB" => (speed * 1024.0) as u64,
+                    "MiB" => (speed * 1024.0 * 1024.0) as u64,
+                    "GiB" => (speed * 1024.0 * 1024.0 * 1024.0) as u64,
+                    "TiB" => (speed * 1024.0 * 1024.0 * 1024.0 * 1024.0) as u64,
+                    _ => speed as u64,
+                };
+                
+                let mut downloads_guard = downloads.write().await;
+                if let Some(state) = downloads_guard.get_mut(app_name) {
+                    state.last_bytes_downloaded = state.bytes_downloaded;
+                    state.last_progress_time = tokio::time::Instant::now();
                 }
             }
         }
-
-        Err(anyhow!("Failed to download file {} from any URL", file_info.filename))
+        
+        // File information: "Downloading: file_name.ext"
+        if line.contains("Downloading:") || line.contains("Installing:") {
+            println!("📁 {}", line);
+        }
+        
+        // Completion messages
+        if line.contains("Download complete") || line.contains("Installation finished") {
+            println!("✅ {}", line);
+        }
+        
+        // Error messages
+        if line.contains("ERROR") || line.contains("FAILED") || line.contains("Error") {
+            println!("❌ {}", line);
+        }
     }
 
     async fn download_file_from_url(
@@ -384,6 +454,23 @@ impl GameDownloader {
         if let Some(state) = downloads.get_mut(app_name) {
             state.status = DownloadStatus::Paused;
         }
+        
+        // Try to pause the process (on Unix-like systems)
+        #[cfg(unix)]
+        {
+            let processes = self.running_processes.read().await;
+            if let Some(process_arc) = processes.get(app_name) {
+                let process_guard = process_arc.lock().await;
+                if let Some(child) = process_guard.as_ref() {
+                    use std::os::unix::process::CommandExt;
+                    // On Unix, we can try to send SIGSTOP to pause the process
+                    unsafe {
+                        libc::kill(child.id().unwrap_or(0) as i32, libc::SIGSTOP);
+                    }
+                }
+            }
+        }
+        
         Ok(())
     }
 
@@ -392,14 +479,53 @@ impl GameDownloader {
         if let Some(state) = downloads.get_mut(app_name) {
             state.status = DownloadStatus::Downloading;
         }
+        
+        // Try to resume the process (on Unix-like systems)
+        #[cfg(unix)]
+        {
+            let processes = self.running_processes.read().await;
+            if let Some(process_arc) = processes.get(app_name) {
+                let process_guard = process_arc.lock().await;
+                if let Some(child) = process_guard.as_ref() {
+                    use std::os::unix::process::CommandExt;
+                    // On Unix, we can try to send SIGCONT to resume the process
+                    unsafe {
+                        libc::kill(child.id().unwrap_or(0) as i32, libc::SIGCONT);
+                    }
+                }
+            }
+        }
+        
         Ok(())
     }
 
     pub async fn cancel_download(&self, app_name: &str) -> Result<()> {
-        let mut downloads = self.downloads.write().await;
-        if let Some(state) = downloads.get_mut(app_name) {
-            state.status = DownloadStatus::Cancelled;
+        // Mark as cancelled in state
+        {
+            let mut downloads = self.downloads.write().await;
+            if let Some(state) = downloads.get_mut(app_name) {
+                state.status = DownloadStatus::Cancelled;
+            }
         }
+        
+        // Kill the process if it's running
+        {
+            let processes = self.running_processes.read().await;
+            if let Some(process_arc) = processes.get(app_name) {
+                let mut process_guard = process_arc.lock().await;
+                if let Some(child) = process_guard.as_mut() {
+                    let _ = child.kill().await;
+                    *process_guard = None;
+                }
+            }
+        }
+        
+        // Remove from running processes
+        {
+            let mut processes = self.running_processes.write().await;
+            processes.remove(app_name);
+        }
+        
         Ok(())
     }
 }

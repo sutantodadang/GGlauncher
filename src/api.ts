@@ -10,6 +10,8 @@ export interface Game {
     build_version?: string;
     can_run_offline: boolean;
     catalog_item_id: string;
+    namespace: string;
+    label_name: string;
     is_dlc: boolean;
     platform: string;
     install_size: number;
@@ -45,6 +47,14 @@ export interface AuthStatus {
     expires_at?: string;
 }
 
+export interface AuthJsonData {
+    redirectUrl?: string;
+    authorizationCode: string;
+    exchangeCode?: string;
+    sid?: string;
+    ssoV2Enabled?: boolean;
+}
+
 export interface DownloadProgress {
     app_name: string;
     status: 'Queued' | 'Downloading' | 'Verifying' | 'Installing' | 'Completed' | 'Failed' | 'Paused' | 'Cancelled';
@@ -67,6 +77,18 @@ export interface LaunchOptions {
     working_directory?: string;
 }
 
+export interface GameConfig {
+    wine_version?: string;
+    proton_version?: string;
+    wine_prefix?: string;
+    dll_overrides: Record<string, string>;
+    registry_entries: Record<string, string>;
+    environment_vars: Record<string, string>;
+    launch_args: string[];
+    pre_launch_commands: string[];
+    post_launch_commands: string[];
+}
+
 // API functions
 export const api = {
     // Authentication
@@ -76,6 +98,14 @@ export const api = {
 
     async authenticate(): Promise<AuthStatus> {
         return invoke('authenticate');
+    },
+
+    async authenticateWithJson(authData: AuthJsonData): Promise<AuthStatus> {
+        return invoke('authenticate_with_json', { authData });
+    },
+
+    async logout(): Promise<void> {
+        return invoke('logout');
     },
 
     // Games
@@ -120,6 +150,27 @@ export const api = {
     // Wine/Proton
     async getWineVersions(): Promise<string[]> {
         return invoke('get_wine_versions');
+    },
+
+    async checkWineStatus(): Promise<boolean> {
+        return invoke('check_wine_status');
+    },
+
+    // Game info and configuration
+    async getGameInfo(appName: string): Promise<Game> {
+        return invoke('get_game_info', { appName });
+    },
+
+    async updateGameConfig(appName: string, config: GameConfig): Promise<void> {
+        return invoke('update_game_config', { appName, config });
+    },
+
+    async installWineDependencies(appName: string, dependencies: string[]): Promise<void> {
+        return invoke('install_wine_dependencies', { appName, dependencies });
+    },
+
+    async createGameWinePrefix(appName: string): Promise<void> {
+        return invoke('create_game_wine_prefix', { appName });
     },
 
     // Events
