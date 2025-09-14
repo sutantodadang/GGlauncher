@@ -24,7 +24,7 @@ pub struct DownloadRequest {
 }
 
 impl AppState {
-    pub async fn new() -> Result<Self> {
+    pub async fn new(app_handle: AppHandle) -> Result<Self> {
         let config_dir = dirs::config_dir()
             .ok_or_else(|| anyhow::anyhow!("Could not find config directory"))?
             .join("gglauncher");
@@ -32,7 +32,7 @@ impl AppState {
         let db_path = config_dir.join("database.db");
         let database = Database::new(&db_path).await?;
         let db_arc = Arc::new(database);
-        let legendary_client = LegendaryClient::new(Some(db_arc.clone()))?;
+        let legendary_client = LegendaryClient::new(Some(db_arc.clone()), app_handle)?;
         let downloader = GameDownloader::new();
         let wine_manager = WineManager::new()?;
 

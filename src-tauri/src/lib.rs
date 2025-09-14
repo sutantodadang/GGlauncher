@@ -14,6 +14,7 @@ use commands::*;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             #[cfg(target_os = "windows")]
@@ -31,7 +32,7 @@ pub fn run() {
             // Initialize app state
             let app_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                match commands::AppState::new().await {
+                match commands::AppState::new(app_handle.clone()).await {
                     Ok(state) => {
                         // Set app handle for downloader
                         state.downloader.set_app_handle(app_handle.clone()).await;

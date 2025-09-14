@@ -2,9 +2,10 @@ use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use tokio::sync::Mutex;
+use tauri::AppHandle;
+use tauri_plugin_shell::ShellExt;
 
 use crate::models::*;
 use crate::db::Database;
@@ -43,10 +44,11 @@ pub struct LegendaryClient {
     pub auth: Arc<Mutex<LegendaryAuth>>,
     pub library: LegendaryLibrary,
     pub manifest: LegendaryManifest,
+    pub app_handle: AppHandle,
 }
 
 impl LegendaryClient {
-    pub fn new(database: Option<Arc<Database>>) -> Result<Self> {
+    pub fn new(database: Option<Arc<Database>>, app_handle: AppHandle) -> Result<Self> {
         let client = Arc::new(
             Client::builder()
                 .cookie_store(true)
@@ -55,18 +57,24 @@ impl LegendaryClient {
         );
 
         let mut auth = LegendaryAuth::new();
+        auth.set_app_handle(app_handle.clone());
         if let Some(db) = &database {
             auth.set_database(db.clone());
         }
         let auth = Arc::new(Mutex::new(auth));
-        let library = LegendaryLibrary::new();
-        let manifest = LegendaryManifest::new();
+
+        let mut library = LegendaryLibrary::new();
+        library.set_app_handle(app_handle.clone());
+
+        let mut manifest = LegendaryManifest::new();
+        manifest.set_app_handle(app_handle.clone());
 
         Ok(Self {
             client,
             auth,
             library,
             manifest,
+            app_handle,
         })
     }
 
@@ -166,21 +174,26 @@ impl LegendaryClient {
     }
 }
 
-// Wrapper struct for calling legendary binary
-pub struct LegendaryWrapper;
+// Wrapper struct for calling legendary binary using Tauri sidecar
+#[derive(Clone)]
+pub struct LegendaryWrapper {
+    app_handle: AppHandle,
+}
 
 impl LegendaryWrapper {
-    pub fn call_legendary(args: &[&str]) -> Result<String> {
-        // Get the directory where the current executable is located
-        let exe_path = std::env::current_exe()?;
-        let exe_dir = exe_path.parent().unwrap_or(std::path::Path::new("."));
-        let legendary_path = exe_dir.join("legendary.exe");
+    pub fn new(app_handle: AppHandle) -> Self {
+        Self { app_handle }
+    }
 
-        let output = Command::new(legendary_path)
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()?;
+    pub async fn call_legendary(&self, args: &[&str]) -> Result<String> {
+        println!("🔧 Executing legendary command: legendary {}", args.join(" "));
+
+        let sidecar_command = self.app_handle
+            .shell()
+            .sidecar("legendary")?
+            .args(args);
+
+        let output = sidecar_command.output().await?;
 
         if output.status.success() {
             let stdout = String::from_utf8(output.stdout)?;
@@ -191,18 +204,15 @@ impl LegendaryWrapper {
         }
     }
 
-    pub fn call_legendary_interactive(args: &[&str]) -> Result<String> {
-        // For interactive commands like auth, we need different stdio handling
-        let exe_path = std::env::current_exe()?;
-        let exe_dir = exe_path.parent().unwrap_or(std::path::Path::new("."));
-        let legendary_path = exe_dir.join("legendary.exe");
+    pub async fn call_legendary_interactive(&self, args: &[&str]) -> Result<String> {
+        println!("🔧 Executing legendary interactive command: legendary {}", args.join(" "));
 
-        let output = Command::new(legendary_path)
-            .args(args)
-            .stdin(Stdio::null())  // Don't provide stdin to avoid EOF errors for non-auth commands
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()?;
+        let sidecar_command = self.app_handle
+            .shell()
+            .sidecar("legendary")?
+            .args(args);
+
+        let output = sidecar_command.output().await?;
 
         if output.status.success() {
             let stdout = String::from_utf8(output.stdout)?;
@@ -213,22 +223,15 @@ impl LegendaryWrapper {
         }
     }
 
-    pub fn call_legendary_auth_background(args: &[&str]) -> Result<String> {
-        // For authentication commands that run in background without blocking
-        let exe_path = std::env::current_exe()?;
-        let exe_dir = exe_path.parent().unwrap_or(std::path::Path::new("."));
-        let legendary_path = exe_dir.join("legendary.exe");
+    pub async fn call_legendary_auth_background(&self, args: &[&str]) -> Result<String> {
+        println!("🔧 Executing legendary auth background command: legendary {}", args.join(" "));
 
-        // Spawn the process without waiting for completion
-        let mut child = Command::new(legendary_path)
-            .args(args)
-            .stdin(Stdio::null())  // Don't inherit stdin to avoid blocking
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+        let sidecar_command = self.app_handle
+            .shell()
+            .sidecar("legendary")?
+            .args(args);
 
-        // Wait for the process to complete (but it will run in background)
-        let output = child.wait_with_output()?;
+        let output = sidecar_command.output().await?;
 
         if output.status.success() {
             let stdout = String::from_utf8(output.stdout)?;
@@ -239,51 +242,26 @@ impl LegendaryWrapper {
         }
     }
 
-    pub async fn call_legendary_auth_background_async(args: &[&str]) -> Result<String> {
-        // For authentication that runs in background without blocking UI
-        let args_vec: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        tokio::task::spawn_blocking(move || {
-            let args_ref: Vec<&str> = args_vec.iter().map(|s| s.as_str()).collect();
-            Self::call_legendary_auth_background(&args_ref)
-        }).await?
-    }
+    pub async fn call_legendary_with_yes(&self, args: &[&str]) -> Result<String> {
+        println!("🔧 Executing legendary with --yes command: legendary {}", args.join(" "));
 
-    pub async fn call_legendary_async(args: &[&str]) -> Result<String> {
-        // For async operations, we still use blocking calls but wrap them
-        let args_vec: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        tokio::task::spawn_blocking(move || {
-            let args_ref: Vec<&str> = args_vec.iter().map(|s| s.as_str()).collect();
-            Self::call_legendary(&args_ref)
-        }).await?
-    }
+        let mut args_with_yes = vec!["--yes"];
+        args_with_yes.extend_from_slice(args);
 
-    pub async fn call_legendary_interactive_async(args: &[&str]) -> Result<String> {
-        // For interactive async operations
-        let args_vec: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        tokio::task::spawn_blocking(move || {
-            let args_ref: Vec<&str> = args_vec.iter().map(|s| s.as_str()).collect();
-            Self::call_legendary_interactive(&args_ref)
-        }).await?
-    }
+        let sidecar_command = self.app_handle
+            .shell()
+            .sidecar("legendary")?
+            .args(&args_with_yes);
 
-    pub async fn call_legendary_auth_async(args: &[&str]) -> Result<String> {
-        // For authentication async operations with stdin support
-        let args_vec: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        tokio::task::spawn_blocking(move || {
-            let args_ref: Vec<&str> = args_vec.iter().map(|s| s.as_str()).collect();
-            Self::call_legendary_auth_background(&args_ref)
-        }).await?
-    }
+        let output = sidecar_command.output().await?;
 
-    pub async fn call_legendary_with_yes_async(args: &[&str]) -> Result<String> {
-        // For commands that need --yes flag to avoid interactive prompts
-        let args_vec: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        tokio::task::spawn_blocking(move || {
-            let mut args_with_yes = vec!["--yes".to_string()];
-            args_with_yes.extend(args_vec);
-            let args_ref: Vec<&str> = args_with_yes.iter().map(|s| s.as_str()).collect();
-            Self::call_legendary_interactive(&args_ref)
-        }).await?
+        if output.status.success() {
+            let stdout = String::from_utf8(output.stdout)?;
+            Ok(stdout)
+        } else {
+            let stderr = String::from_utf8(output.stderr)?;
+            Err(anyhow!("Legendary command failed: {}", stderr))
+        }
     }
 }
 
@@ -291,6 +269,7 @@ impl LegendaryWrapper {
 pub struct LegendaryAuth {
     tokens: Option<EpicTokens>,
     database: Option<Arc<Database>>,
+    wrapper: Option<LegendaryWrapper>,
 }
 
 impl LegendaryAuth {
@@ -298,7 +277,12 @@ impl LegendaryAuth {
         Self {
             tokens: None,
             database: None,
+            wrapper: None,
         }
+    }
+
+    pub fn set_app_handle(&mut self, app_handle: AppHandle) {
+        self.wrapper = Some(LegendaryWrapper::new(app_handle));
     }
 
     pub fn set_database(&mut self, database: Arc<Database>) {
@@ -338,7 +322,7 @@ impl LegendaryAuth {
 
         // Use legendary's auth with --disable-webview to open external browser
         // This should not block and will open the browser immediately
-        match LegendaryWrapper::call_legendary_auth_background_async(&["auth", "--disable-webview"]).await {
+        match self.wrapper.as_ref().unwrap().call_legendary_auth_background(&["auth", "--disable-webview"]).await {
             Ok(output) => {
                 println!("✅ Legendary authentication completed");
                 // Parse the output to extract user info
@@ -349,7 +333,7 @@ impl LegendaryAuth {
                 println!("🔄 Trying authentication without webview flag...");
 
                 // Fallback: Try without the --disable-webview flag
-                match LegendaryWrapper::call_legendary_auth_background_async(&["auth"]).await {
+                match self.wrapper.as_ref().unwrap().call_legendary_auth_background(&["auth"]).await {
                     Ok(output) => {
                         println!("✅ Legendary authentication successful");
                         self.parse_auth_output(&output).await
@@ -377,7 +361,7 @@ impl LegendaryAuth {
         // Use legendary's auth command with authorization code
         let auth_args = ["auth", "--code", &auth_data.authorization_code];
 
-        match LegendaryWrapper::call_legendary_async(&auth_args).await {
+        match self.wrapper.as_ref().unwrap().call_legendary(&auth_args).await {
             Ok(output) => {
                 println!("✅ Legendary JSON authentication completed");
                 println!("📄 Auth output: {}", output);
@@ -404,7 +388,7 @@ impl LegendaryAuth {
 
     async fn parse_auth_output(&mut self, _output: &str) -> Result<AuthStatus> {
         // Try to get user info from legendary status command
-        match LegendaryWrapper::call_legendary_async(&["status"]).await {
+        match self.wrapper.as_ref().unwrap().call_legendary(&["status"]).await {
             Ok(status_output) => {
                 // Debug: print the raw output to see what we're getting
                 println!("🔍 Legendary status output:\n{}", status_output);
@@ -531,7 +515,7 @@ impl LegendaryAuth {
             Some(tokens) => {
                 if chrono::Utc::now() < tokens.expires_at {
                     // Get fresh token from legendary
-                    match LegendaryWrapper::call_legendary_async(&["auth", "--token"]).await {
+                    match self.wrapper.as_ref().unwrap().call_legendary(&["auth", "--token"]).await {
                         Ok(token_output) => {
                             let token = token_output.trim().to_string();
                             Ok(token)
@@ -548,7 +532,7 @@ impl LegendaryAuth {
 
     async fn refresh_tokens(&mut self) -> Result<()> {
         // Try to refresh using legendary
-        match LegendaryWrapper::call_legendary_async(&["auth", "--refresh"]).await {
+        match self.wrapper.as_ref().unwrap().call_legendary(&["auth", "--refresh"]).await {
             Ok(_) => {
                 println!("✅ Tokens refreshed successfully");
                 Ok(())
@@ -584,7 +568,7 @@ impl LegendaryAuth {
         }
 
         // Call legendary logout
-        match LegendaryWrapper::call_legendary_async(&["auth", "--delete"]).await {
+        match self.wrapper.as_ref().unwrap().call_legendary(&["auth", "--delete"]).await {
             Ok(_) => println!("✅ Legendary logout successful"),
             Err(e) => println!("⚠️  Legendary logout warning: {}", e),
         }
@@ -600,18 +584,26 @@ impl LegendaryAuth {
 
 // Library module that uses legendary binary
 #[derive(Clone)]
-pub struct LegendaryLibrary;
+pub struct LegendaryLibrary {
+    wrapper: Option<LegendaryWrapper>,
+}
 
 impl LegendaryLibrary {
     pub fn new() -> Self {
-        Self
+        Self {
+            wrapper: None,
+        }
+    }
+
+    pub fn set_app_handle(&mut self, app_handle: AppHandle) {
+        self.wrapper = Some(LegendaryWrapper::new(app_handle));
     }
 
     pub async fn get_owned_games(&self, _access_token: &str) -> Result<Vec<Game>> {
         println!("🎮 Fetching owned games from Epic Games via legendary...");
 
         // Call legendary list-games --json
-        match LegendaryWrapper::call_legendary_async(&["list-games", "--json"]).await {
+        match self.wrapper.as_ref().unwrap().call_legendary(&["list-games", "--json"]).await {
             Ok(json_output) => {
                 self.parse_games_json(&json_output)
             }
@@ -824,11 +816,19 @@ impl LegendaryLibrary {
 
 // Manifest module that uses legendary binary
 #[derive(Clone)]
-pub struct LegendaryManifest;
+pub struct LegendaryManifest {
+    wrapper: Option<LegendaryWrapper>,
+}
 
 impl LegendaryManifest {
     pub fn new() -> Self {
-        Self
+        Self {
+            wrapper: None,
+        }
+    }
+
+    pub fn set_app_handle(&mut self, app_handle: AppHandle) {
+        self.wrapper = Some(LegendaryWrapper::new(app_handle));
     }
 
     pub async fn get_manifest(&self, _namespace: &str, _catalog_item_id: &str, app_name: &str, _platform: &str, _access_token: &str) -> Result<DownloadManifest> {
@@ -836,7 +836,7 @@ impl LegendaryManifest {
 
         // Call legendary list-files --json <app_name> to get detailed file information
         // Use --yes to automatically answer yes to any prompts
-        match LegendaryWrapper::call_legendary_with_yes_async(&["list-files", app_name, "--json"]).await {
+        match self.wrapper.as_ref().unwrap().call_legendary_with_yes(&["list-files", app_name, "--json"]).await {
             Ok(json_output) => {
                 self.parse_manifest_json(&json_output, _namespace, _catalog_item_id, app_name)
             }
